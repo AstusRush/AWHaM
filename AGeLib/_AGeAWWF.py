@@ -7,6 +7,55 @@ from ._AGeNotify import ExceptionOutput, trap_exc_during_debug, NotificationEven
 from ._AGeFunctions import *
 #endregion Import
 
+#region Helper Functions
+def getWaylandCursorScreenIndex():
+    """
+    Queries KWin via DBus to find which screen index has the cursor. \\
+    Needed for Wayland since it does not grant easy access to screen information for security reasons.
+    """
+    import subprocess
+    response = "DBus Query Failed!"
+    try:
+        # Query KWin's display properties via DBus
+        response = subprocess.check_output(["qdbus", "org.kde.KWin", "/KWin", "org.kde.KWin.supportInformation"], text=True)
+        for line in response.splitlines():
+            if "Active Screen:" in line:
+                return int(line.split(":")[-1].strip())
+    except Exception:
+        NC(2,"Could not determine active screen in Wayland setup. Defaulting to leftmost primary screen.", exc=True, input=response)
+    else:
+        NC(2,"Could not determine active screen in Wayland setup. Defaulting to leftmost primary screen. Reason: No \"Active Screen:\" in response to DBus query.",input=response)
+    return 0
+
+def getScreenAtCursor():
+    # This checks if we are on wayland using KDE and are not forcing the X11 compatibility since we need and can do a workaround for getting the screen in this case
+    #NOTE: Since moving and resizing windows would require substantially larger workarounds (if those are even possible) "xcb" is always set for now (thus enforcing the use of XWayland)
+    #       Which means that this if statement will always evaluate to False for now.
+    #NOTE: I have tested the workaround and it works on Kubuntu 26.04 LTS (though in the future it should be checked if the interface has changed)
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland" and os.environ.get("XDG_CURRENT_DESKTOP") == "KDE" and os.environ.get("QT_QPA_PLATFORM") != "xcb":
+        return QtWidgets.QApplication.screens()[getWaylandCursorScreenIndex()]
+    else:
+        return QtWidgets.QApplication.screenAt(QtGui.QCursor.pos())
+"""
+===============================================================================
+FUTURE WAYLAND ARCHITECTURAL REWRITE ROADMAP
+===============================================================================
+Transitioning AGeLib from XWayland (xcb) to native Wayland requires bypassing
+client-side sandboxing, which blocks QCursor.pos() and absolute geometry management.
+To achieve this, implement two core pillars: 1) A positioning engine using system
+DBus/XDG Portals (e.g., 'org.kde.KWin.Scripting') to handle layouts natively, and
+2) For APE: A rendering engine that offloads Panda3D rendering to off-screen FBOs/textures,
+piping them into a QOpenGLWidget to bypass the loss of raw WId handling.
+
+KEYWORDS FOR FUTURE SEARCHES:
+- "KWin DBus scripting window positioning Python"
+- "XDG Desktop Portal WindowManagement interface specifications"
+- "Wayland subsurface cross-process widget embedding textures"
+- "PyQt6 QOpenGLWidget offscreen rendering texture allocation"
+===============================================================================
+"""
+
+#endregion Helper Functions
 
 #region AWWF
 
@@ -314,7 +363,7 @@ class AWWF(QtWidgets.QMainWindow): # Astus Window With Frame
             #   The second move uses the new frameGeometry to correct the position.
             try:
                 frameGm = self.frameGeometry()
-                screen = QtWidgets.QApplication.screenAt(QtGui.QCursor.pos())
+                screen = getScreenAtCursor()
                 centerPoint = screen.availableGeometry().center()
                 frameGm.moveCenter(centerPoint)
                 self.move(frameGm.topLeft())
@@ -360,7 +409,7 @@ class AWWF(QtWidgets.QMainWindow): # Astus Window With Frame
             if screen is None:
                 scale = self.screen().logicalDotsPerInchX()/96.0
             elif screen is True:
-                scale = QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()).logicalDotsPerInchX()/96.0
+                scale = getScreenAtCursor().logicalDotsPerInchX()/96.0
             else:
                 scale = screen.logicalDotsPerInchX()/96.0
             if h is None:
@@ -384,23 +433,29 @@ class AWWF(QtWidgets.QMainWindow): # Astus Window With Frame
         if event.type() == 6 and App().enableHotkeys: # QtCore.QEvent.KeyPress
             if event.modifiers() == QtCore.Qt.AltModifier:
                 if event.key() == QtCore.Qt.Key_T :#and source is self: # Alt+T to toggle on top
+                    #NC(10,f"On Top: {self.OnTop} {bool(self.windowFlags() & QtCore.Qt.WindowStaysOnTopHint)}") #NOTE: Window Manager seems to not set/unset the OnTopHint flag when moving a window on top through OS-hotkeys
+                    #MAYBE: Add an optional OnTop button to the TopBar like on linux that also reflects the current OnTop status
                     if not self.OnTop:
                         print("Try OnTop")
                         self.OnTop = True
-                        self.setWindowFlag(QtCore.Qt.X11BypassWindowManagerHint,True)
-                        self.setWindowFlag(QtCore.Qt.BypassWindowManagerHint,True)
+                        if platform.system() == 'Windows':
+                            self.setWindowFlag(QtCore.Qt.X11BypassWindowManagerHint,True)
+                            self.setWindowFlag(QtCore.Qt.BypassWindowManagerHint,True)
                         self.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint,True)
                         QtWidgets.QApplication.instance().processEvents()
                         self.show()
+                        self.activateWindow()
                         return True
                     else:
                         print("No longer OnTop")
                         self.OnTop = False
-                        self.setWindowFlag(QtCore.Qt.X11BypassWindowManagerHint,False)
-                        self.setWindowFlag(QtCore.Qt.BypassWindowManagerHint,False)
+                        if platform.system() == 'Windows':
+                            self.setWindowFlag(QtCore.Qt.X11BypassWindowManagerHint,False)
+                            self.setWindowFlag(QtCore.Qt.BypassWindowManagerHint,False)
                         self.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint,False)
                         QtWidgets.QApplication.instance().processEvents()
                         self.show()
+                        self.activateWindow()
                         return True
             else:
                 if event.key() == QtCore.Qt.Key_F1:
@@ -447,6 +502,17 @@ class AWWF(QtWidgets.QMainWindow): # Astus Window With Frame
         #if type(source) == QtWidgets.QAction and event.type() == QtCore.QEvent.Enter and source.toolTip()!="": #==10
         #    QtWidgets.QToolTip.showText(QtGui.QCursor.pos(),source.toolTip(),source)
         return super(AWWF, self).eventFilter(source, event) # let the normal eventFilter handle the event
+
+class NotificationPopup(QtWidgets.QTextEdit):
+    #MAYBE: The Notification Popup is WIP, very experimental, and currently quite unstable
+    def __init__(self, parent):
+        super().__init__(parent)
+    
+    def populate(self):
+        self.clear()
+        notifications = App().Notification_List[-5:]
+        text = "\n\n".join([str(i) for i in notifications])
+        self.setText(text)
 
 class TopBar_Widget(QtWidgets.QWidget): # CRITICAL: there should be a flag to merely hide the 3 control buttons in fullscreen instead of hiding top and status bar completely
     def __init__(self, parent=None, DoInit=False, IncludeMenu = False, IncludeFontSpinBox = True, IncludeErrorButton = False, IncludeAdvancedCB = False):
@@ -580,6 +646,7 @@ class TopBar_Widget(QtWidgets.QWidget): # CRITICAL: there should be a flag to me
             self.layout().addWidget(self.Error_Label, 0, 100, 1, 1,QtCore.Qt.AlignRight)
             self.Error_Label.installEventFilter(self)
             self.Error_Label.clicked.connect(lambda: QtWidgets.QApplication.instance().showWindow_Notifications())
+            self.NotificationPopup = None #MAYBE: The Notification Popup is WIP, very experimental, and currently quite unstable
     
     def minimize(self):
         self.window().showMinimized()
@@ -643,9 +710,42 @@ class TopBar_Widget(QtWidgets.QWidget): # CRITICAL: there should be a flag to me
                     self.MinimizeButton.setAutoRaise(False)
                 elif event.type() == QtCore.QEvent.Leave:
                     self.MinimizeButton.setAutoRaise(True)
-        elif self.IncludeErrorButton and source is self.Error_Label and event.type() == QtCore.QEvent.Enter: #==10
-            QtWidgets.QToolTip.showText(QtGui.QCursor.pos(),self.Error_Label.toolTip(),self.Error_Label)
+            elif self.IncludeErrorButton and source is self.Error_Label:
+                if True:
+                    global_pos = self.Error_Label.mapToGlobal(self.Error_Label.rect().bottomLeft())
+                    QtWidgets.QToolTip.showText(global_pos,self.Error_Label.toolTip(),self.Error_Label)
+                else:
+                    #MAYBE: The Notification Popup is WIP, very experimental, and currently quite unstable
+                    self.createNotificationPopup()
+                    if event.type() == QtCore.QEvent.Enter:
+                        self.NotificationPopup.setHidden(False)
+                        #self.NotificationPopup.move(self.Error_Label.rect().bottomLeft())
+                        # Get global position of Error_Label's bottom left
+                        global_pos = self.Error_Label.mapToGlobal(self.Error_Label.rect().bottomLeft())
+                        window_pos = self.window().mapFromGlobal(global_pos)
+                        self.NotificationPopup.move(window_pos)
+                        # Calculate available width and height
+                        window = self.window()
+                        window_geom = window.geometry()
+                        popup_x = global_pos.x()
+                        popup_y = global_pos.y()
+                        available_width = window_geom.x() + window_geom.width() - popup_x - 10  # 10px margin
+                        available_height = window_geom.y() + window_geom.height() - popup_y - 10  # 10px margin
+                        self.NotificationPopup.resize(max(100, available_width), max(50, available_height))
+                        self.NotificationPopup.show()
+                        self.NotificationPopup.populate()
+                    elif event.type() == QtCore.QEvent.Leave:
+                        self.NotificationPopup.setHidden(True)
         return super(TopBar_Widget, self).eventFilter(source, event)
+    
+    def createNotificationPopup(self):
+        #MAYBE: The Notification Popup is WIP, very experimental, and currently quite unstable
+        if self.NotificationPopup is None:
+            self.NotificationPopup = NotificationPopup(self.window())
+        if self.NotificationPopup.parent() is not self.window():
+            self.NotificationPopup.setParent(self.window())
+        self.NotificationPopup.show()
+        self.NotificationPopup.setHidden(True)
     
     def mousePressEvent(self,event):
         # type: (QtGui.QMouseEvent) -> None
@@ -678,7 +778,7 @@ class TopBar_Widget(QtWidgets.QWidget): # CRITICAL: there should be a flag to me
                 Tolerance = 5
                 eventPos = event.globalPos()
                 try:
-                    screen = QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()).availableGeometry()
+                    screen = getScreenAtCursor().availableGeometry()
                 except: #For backwards compatibility
                     screenNumber = QtWidgets.QApplication.desktop().screenNumber(QtWidgets.QApplication.desktop().cursor().pos())
                     screen = QtWidgets.QApplication.desktop().availableGeometry(screenNumber)
@@ -1065,7 +1165,7 @@ class MMenuBar(QtWidgets.QMenuBar): # Moveable Menu Bar
                 Tolerance = 5
                 eventPos = event.globalPos()
                 try:
-                    screen = QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()).availableGeometry()
+                    screen = getScreenAtCursor().availableGeometry()
                 except: #For backwards compatibility
                     screenNumber = QtWidgets.QApplication.desktop().screenNumber(QtWidgets.QApplication.desktop().cursor().pos())
                     screen = QtWidgets.QApplication.desktop().availableGeometry(screenNumber)
@@ -1202,7 +1302,7 @@ class MTabWidget(QtWidgets.QTabWidget): # Moveable Tab Widget
                 Tolerance = 5
                 eventPos = event.globalPos()
                 try:
-                    screen = QtWidgets.QApplication.screenAt(QtGui.QCursor.pos()).availableGeometry()
+                    screen = getScreenAtCursor().availableGeometry()
                 except: #For backwards compatibility
                     screenNumber = QtWidgets.QApplication.desktop().screenNumber(QtWidgets.QApplication.desktop().cursor().pos())
                     screen = QtWidgets.QApplication.desktop().availableGeometry(screenNumber)

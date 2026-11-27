@@ -38,18 +38,18 @@ class _TypeWidget(AGeWidgets.TightGridWidget):
         return self.get()
 
 class Int(_TypeWidget):
-    def __init__(self, parent: 'QtWidgets.QWidget', displayname:str, default:int, min_:int=None, max_:int=None, unit="") -> None:
+    def __init__(self, parent: 'QtWidgets.QWidget', displayname:str, default:int, min_:int=None, max_:int=None, unit="", _doNotConnectSignal=False) -> None:
         super().__init__(parent)
         self.NameLabel = self.addWidget(QtWidgets.QLabel(f"{displayname}", self),0,0)
         self.SpinBox = self.addWidget(QtWidgets.QSpinBox(self),0,1)
         if unit:
             self.SpinBox.setSuffix(f" {unit}")
-        if min_:
+        if min_ is not None:
             self.SpinBox.setMinimum(min_)
-        if max_:
+        if max_ is not None:
             self.SpinBox.setMaximum(max_)
         self.SpinBox.setValue(default)
-        self.S_ValueChanged = self.SpinBox.valueChanged
+        if not _doNotConnectSignal: self.S_ValueChanged = self.SpinBox.valueChanged
     
     def get(self) -> int:
         return self.SpinBox.value()
@@ -63,8 +63,35 @@ class Int(_TypeWidget):
     def copyFrom(self, other:'Int'):
         self.SpinBox.setValue(other.SpinBox.value())
 
+class IntSlider(Int):
+    S_ValueChanged:'pyqtSignal' = pyqtSignal(int)
+    def __init__(self, parent: 'QtWidgets.QWidget', displayname:str, default:int, min_:int=-10, max_:int=10, unit="") -> None:
+        super().__init__(parent=parent, displayname=displayname, default=default, min_=min_, max_=max_, unit=unit, _doNotConnectSignal=True)
+        self.Slider = self.addWidget(QtWidgets.QSlider(self),1,0,1,2)
+        self.Slider.setOrientation(QtCore.Qt.Orientation.Horizontal)
+        if min_ is not None:
+            self.Slider.setMinimum(min_)
+        if max_ is not None:
+            self.Slider.setMaximum(max_)
+        self.Slider.setValue(default)
+        self.Slider.setSingleStep(1)
+        self.Slider.setPageStep(1)
+        
+        self.SpinBox.valueChanged.connect(lambda val: self._changed(val))
+        self.Slider.valueChanged.connect(lambda val: self._changed(val))
+    
+    def _changed(self, val:int):
+        #NOTE: set and copyFrom send a signal, triggering _changed and thus updating the slider
+        self.SpinBox.blockSignals(True)
+        self.Slider.blockSignals(True)
+        self.SpinBox.setValue(val)
+        self.Slider.setValue(val)
+        self.SpinBox.blockSignals(False)
+        self.Slider.blockSignals(False)
+        self.S_ValueChanged.emit(val)
+
 class Float(_TypeWidget):
-    def __init__(self, parent: 'QtWidgets.QWidget', displayname:str, default:float, min_:float=None, max_:float=None, unit="", precise=False) -> None:
+    def __init__(self, parent: 'QtWidgets.QWidget', displayname:str, default:float, min_:float=None, max_:float=None, unit="", precise=False, _doNotConnectSignal=False) -> None:
         super().__init__(parent)
         self.NameLabel = self.addWidget(QtWidgets.QLabel(f"{displayname}", self),0,0)
         if precise:
@@ -82,12 +109,12 @@ class Float(_TypeWidget):
                 ExceptionOutput()
         if unit:
             self.SpinBox.setSuffix(f" {unit}")
-        if min_:
+        if min_ is not None:
             self.SpinBox.setMinimum(min_)
-        if max_:
+        if max_ is not None:
             self.SpinBox.setMaximum(max_)
         self.SpinBox.setValue(default)
-        self.S_ValueChanged = self.SpinBox.valueChanged
+        if not _doNotConnectSignal: self.S_ValueChanged = self.SpinBox.valueChanged
     
     def get(self) -> float:
         return self.SpinBox.value()
@@ -100,6 +127,34 @@ class Float(_TypeWidget):
     
     def copyFrom(self, other:'Float'):
         self.SpinBox.setValue(other.SpinBox.value())
+
+class FloatSlider(Float):
+    S_ValueChanged:'pyqtSignal' = pyqtSignal(float)
+    def __init__(self, parent: 'QtWidgets.QWidget', displayname:str, default:float, min_:float=-10, max_:float=10, unit="",sliderPrecision:int=1) -> None:
+        super().__init__(parent=parent, displayname=displayname, default=default, min_=min_, max_=max_, unit=unit, precise=False, _doNotConnectSignal=True)
+        self.SliderPrecision = sliderPrecision
+        self.Slider = self.addWidget(QtWidgets.QSlider(self),1,0,1,2)
+        self.Slider.setOrientation(QtCore.Qt.Orientation.Horizontal)
+        if min_ is not None:
+            self.Slider.setMinimum(math.ceil(min_*10**self.SliderPrecision))
+        if max_ is not None:
+            self.Slider.setMaximum(math.floor(max_*10**self.SliderPrecision))
+        self.Slider.setValue(int(default))
+        self.Slider.setSingleStep(1)
+        self.Slider.setPageStep(1)
+        
+        self.SpinBox.valueChanged.connect(lambda val: self._changed(val))
+        self.Slider.valueChanged.connect(lambda val: self._changed(val/(10**self.SliderPrecision)))
+    
+    def _changed(self, val:float):
+        #NOTE: set and copyFrom send a signal, triggering _changed and thus updating the slider
+        self.SpinBox.blockSignals(True)
+        self.Slider.blockSignals(True)
+        self.SpinBox.setValue(val)
+        self.Slider.setValue(int(val*10**self.SliderPrecision))
+        self.SpinBox.blockSignals(False)
+        self.Slider.blockSignals(False)
+        self.S_ValueChanged.emit(val)
 
 class Bool(_TypeWidget):
     S_ValueChanged:pyqtSignal = pyqtSignal(bool)
@@ -127,16 +182,18 @@ class Array(_TypeWidget): #TODO: Make a thingy to input arrays. This should prob
 
 class Path(_TypeWidget):
     S_ValueChanged:pyqtSignal = pyqtSignal(str)
-    def __init__(self, parent: 'QtWidgets.QWidget', displayname:str, default:str, defaultDir:str="") -> None:
+    def __init__(self, parent: 'QtWidgets.QWidget', displayname:str, default:str, defaultDir:str="", filter:str="", initialFilter:str="") -> None:
         super().__init__(parent)
         self.NameLabel = self.addWidget(QtWidgets.QLabel(f"{displayname}", self),0,0)
         self.Button = self.addWidget(AGeWidgets.Button(self,"Set Path",lambda: self.setPath()),0,1)
         self.Path = default
         self.Button.setToolTip(default)
         self.DefaultDir = defaultDir
+        self.Filter = filter
+        self.InitialFilter = initialFilter
     
     def setPath(self):
-        path = QtWidgets.QFileDialog.getOpenFileName(directory=self.DefaultDir)[0]
+        path = QtWidgets.QFileDialog.getOpenFileName(directory=self.DefaultDir, filter=self.Filter, initialFilter=self.InitialFilter)[0]
         if path:
             self.Path = path
             self.Button.setToolTip(path)

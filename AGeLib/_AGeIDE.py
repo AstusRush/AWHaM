@@ -25,6 +25,41 @@ from . import AGeToPy
 from . import _AGeIDE_SH
 #endregion Special Imports
 
+#region Helper Functions
+def getDirDict(theObject):
+    d = dict()
+    for i in dir(theObject):
+        #TODO: This "dir returns other values to "vars" (which uses "__dict__"). It might be better to use "vars" or both. More research required
+        #TODO: Is there a way to get a list of members of class or can it only be done for objects (instances of classes)? Maybe by analysing the code of the init with inspect?
+        try:
+            d[i] = getattr(theObject,i)
+        except: pass
+    return d
+
+def createAPIList(APIDict:dict, SetToAddTo:set, recursionDepth:int=4, ModulePrefix:str="",*, _isInitialCall=True, ModuleSet:set=None, ClassSet:set=None):
+    if ModulePrefix: ModulePrefix+="."
+    if ModuleSet is None: ModuleSet = set()
+    if ClassSet is None: ClassSet = set()
+    for k,v in APIDict.items():
+        if k.startswith("__"): continue
+        if inspect.ismodule(v) and k in ModuleSet: continue
+        if not _isInitialCall and inspect.isbuiltin(v): continue # ensures that builtins are only shown once
+        s = k
+        #if hasattr(v, "__call__"): s+="()" #MAYBE: Find out how to add params
+        s+=" Type: "+str(type(v)) #TODO: Is not displayed for func until parentheses are typed
+        if hasattr(v, "__doc__") and isinstance(v.__doc__, str) and v.__doc__: s+=" Doc: "+(v.__doc__.replace("\n"," ") if len(v.__doc__)<60 else v.__doc__.replace("\n"," ")[:55])
+        s = s.replace(".","․") # Replace dot with similar character to not confuse the parser who tends to interpret the dor as a module separator
+        SetToAddTo.add(ModulePrefix+s)
+        if inspect.isclass(v) and v in ClassSet: continue
+        newRecursionDepth = min(1,recursionDepth-1) if not inspect.ismodule(v) and type(k) in ClassSet else recursionDepth-1
+        if inspect.ismodule(v): ModuleSet.add(k)
+        if inspect.isclass(v): ClassSet.add(v)
+        try: hasattr(v,"test") # This checks if hasattr can be invoked. Catches the case when a C++ object is already deleted
+        except: continue
+        if recursionDepth>0 and (inspect.ismodule(v) or k in ["self",] or (not (inspect.isclass(v) or inspect.ismethod(v) or inspect.isfunction(v)))) and hasattr(v,"__dir__"):
+            #createAPIList({i:getattr(v,i) for i in dir(v) if hasattr(v,i)}, SetToAddTo, recursionDepth-1, ModulePrefix+k, _isInitialCall=False, ModuleSet=ModuleSet, ClassSet=ClassSet)
+            createAPIList(getDirDict(v), SetToAddTo, newRecursionDepth, ModulePrefix+k, _isInitialCall=False, ModuleSet=ModuleSet, ClassSet=ClassSet)
+#endregion Helper Functions
 
 #region IDE General Widgets
 
@@ -81,7 +116,6 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
     """
     #TODO: Add line numbers to Editor
     #TODO: Enable auto indentation for Editor
-    #TODO: Make autocomplete for EditorSc
     #TODO: Try to add the Finder to EditorSc
     returnPressed = pyqtSignal()
     returnCtrlPressed = pyqtSignal()
@@ -91,15 +125,23 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
                     ExecuteButton = True, ExecuteButtonToolTip = "Execute the code",
                     SaveButton = False, LoadButton = False, StandardFolder = "", #CRITICAL: Implement these!!! (EDFA could use these to make saving and loading templates easier.)
                     CheckBox = False, CheckBoxToolTip = "This Check Box seems to have no function",
+                    APIList:list[str]=None,
+                    APIUpdater:typing.Callable[[],list[str]]=None,
+                    APIUpdateButton = False,
+                    automaticallySetUpAutoComplete=True,
                     ):
         if additionalKeywords is None:
             additionalKeywords = []
+        additionalKeywords = list(set(additionalKeywords).union([i for i in list(builtins.__dict__.keys()) if not i.startswith("__")],["match","case"]))
+        if not APIList:
+            APIList = additionalKeywords
         self.hasFloater = False
         self._rectToMultiLast = timetime()
         super(CodeEditorWidget, self).__init__(parent)
-        self.QScintilla = QSciImported
+        self.QScintilla = QSciImported #CRITICAL: Setting this to False leads to exceptions getting thrown
         self.hasExecuteButton = ExecuteButton
         self.hasCheckBox = CheckBox
+        self.hasAPIUpdateButton = APIUpdateButton
         self.setLayout(QtWidgets.QGridLayout(self))
         self.layout().setObjectName("gridLayout")
         self.layout().setContentsMargins(0,0,0,0)
@@ -138,7 +180,7 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
         self.layout().addWidget(self.EContainer)
         App().S_FontChanged.connect(lambda: self._UpdateFontSize())
         App().S_ColourChanged.connect(lambda: self.recolour())
-        if self.QScintilla or self.hasExecuteButton or self.hasCheckBox:
+        if self.QScintilla or self.hasExecuteButton or self.hasCheckBox or self.hasAPIUpdateButton:
             self.Floater = QtWidgets.QWidget(self)
             self.Floater.setFocusPolicy(QtCore.Qt.NoFocus)
             self.Floater.setLayout(QtWidgets.QGridLayout(self.Floater))
@@ -146,32 +188,41 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
             self.Floater.layout().setContentsMargins(0,0,0,0)
             self.Floater.layout().setSpacing(0)
             MaxSizeFactor = 0
-            if self.QScintilla:
+            if self.hasCheckBox:
+                self.CheckBox = QtWidgets.QCheckBox(self.Floater)
+                self.CheckBox.setMaximumSize(24, 24)
+                self.CheckBox.setFocusPolicy(QtCore.Qt.NoFocus)
+                self.CheckBox.setToolTip(CheckBoxToolTip)
+                self.CheckBox.setChecked(False)
+                self.Floater.layout().addWidget(self.CheckBox,0,MaxSizeFactor)
                 MaxSizeFactor += 1
-                self.toggleButton = QtWidgets.QToolButton(self.Floater)
-                self.toggleButton.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_BrowserReload))
-                self.toggleButton.setMaximumSize(24, 24)
-                self.toggleButton.setFocusPolicy(QtCore.Qt.NoFocus)
-                self.toggleButton.setToolTip("Toggle between the QScintilla Editor and the Qt Editor")
-                self.toggleButton.clicked.connect(lambda: self.toggleEditor())
-                self.Floater.layout().addWidget(self.toggleButton,0,2)
             if self.hasExecuteButton:
-                MaxSizeFactor += 1
                 self.executeButton = QtWidgets.QToolButton(self.Floater)
                 self.executeButton.setIcon(recolourIcon(self.style().standardIcon(QtWidgets.QStyle.SP_MediaPlay)))
                 self.executeButton.setMaximumSize(24, 24)
                 self.executeButton.setFocusPolicy(QtCore.Qt.NoFocus)
                 self.executeButton.setToolTip(ExecuteButtonToolTip+"\n(shortcut ctrl+return)")
                 self.executeButton.clicked.connect(lambda: self.sendExecute())
-                self.Floater.layout().addWidget(self.executeButton,0,1)
-            if self.hasCheckBox:
+                self.Floater.layout().addWidget(self.executeButton,0,MaxSizeFactor)
                 MaxSizeFactor += 1
-                self.CheckBox = QtWidgets.QCheckBox(self.Floater)
-                self.CheckBox.setMaximumSize(24, 24)
-                self.CheckBox.setFocusPolicy(QtCore.Qt.NoFocus)
-                self.CheckBox.setToolTip(CheckBoxToolTip)
-                self.CheckBox.setChecked(False)
-                self.Floater.layout().addWidget(self.CheckBox,0,0)
+            if self.QScintilla:
+                self.toggleButton = QtWidgets.QToolButton(self.Floater)
+                self.toggleButton.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_BrowserReload))
+                self.toggleButton.setMaximumSize(24, 24)
+                self.toggleButton.setFocusPolicy(QtCore.Qt.NoFocus)
+                self.toggleButton.setToolTip("Toggle between the QScintilla Editor and the Qt Editor")
+                self.toggleButton.clicked.connect(lambda: self.toggleEditor())
+                self.Floater.layout().addWidget(self.toggleButton,0,MaxSizeFactor)
+                MaxSizeFactor += 1
+            if self.hasAPIUpdateButton:
+                self.APIUpdateButton = QtWidgets.QToolButton(self.Floater)
+                self.APIUpdateButton.setText("A")
+                self.APIUpdateButton.setMaximumSize(24, 24)
+                self.APIUpdateButton.setFocusPolicy(QtCore.Qt.NoFocus)
+                self.APIUpdateButton.setToolTip("Update the autocomplete list")
+                self.APIUpdateButton.clicked.connect(lambda: self.updateAutocomplete())
+                self.Floater.layout().addWidget(self.APIUpdateButton,0,MaxSizeFactor)
+                MaxSizeFactor += 1
             self.Floater.raise_()
             self.Floater.setMaximumSize(MaxSizeFactor*24, 24)
             self.hasFloater = True
@@ -181,6 +232,10 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
             #self.Input_Field_Highlighter = PythonSH(self.Editor.document())
             #self.Lexer = PythonLexerQsci(self.EditorSc, additionalKeywords)
             self.Lexer = Lexer(self.Editor, self.EditorSc, additionalKeywords)
+            if self.QScintilla:
+                self.Lexer.QSciSH.setFoldQuotes(True)
+            if automaticallySetUpAutoComplete: self.setupEditorSc_Autocomplete(APIList)
+            self.APIUpdater = APIUpdater
         except:
             NC(1,exc=True)
         self.recolour()
@@ -241,6 +296,16 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
         #CRITICAL: Instead of changing all tabs, only tabs between "\n" and the first non-space-charater should be converted (using a regular expression that searches for tabs between those but accepting tabs and space in between)
         return text.replace("\t","    ")
     
+    def setEditorFocus(self):
+        if self.EContainer.currentWidget() == self.Editor_Finder:
+            self.Editor.setFocus()
+            self.Editor.moveCursor(QtGui.QTextCursor.MoveOperation.End)
+        elif self.QScintilla:
+            self.EditorSc.setFocus()
+            self.EditorSc.SendScintilla(Qsci.QsciCommand.DocumentEnd)
+        else:
+            raise Exception("Current editor is not self.Editor but self.QScintilla is false... How can this be? Which editor are you using?!")
+    
     def toPlainText(self):
         return self.text()
     
@@ -255,6 +320,8 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
                     self.sendExecute()
                 if event.key() == QtCore.Qt.Key_Backspace and self.QScintilla:
                     self.EditorSc.setScrollWidth(10) # Update the scroll width when backspace is pressed. (Can fail when holding backspace on longer documents but can be updated again by simply selecting another line)
+                if event.key() == QtCore.Qt.Key_Space and event.modifiers() == QtCore.Qt.ControlModifier and source == self.EditorSc:
+                    self.EditorSc.autoCompleteFromAll()
             #if self.QScintilla and event.type() == QtCore.QEvent.KeyRelease:
             #    #if event.key() == QtCore.Qt.AltModifier or event.key() == QtCore.Qt.ShiftModifier:
             #    #    modifiers = QtWidgets.QApplication.keyboardModifiers()
@@ -262,11 +329,11 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
             #    #        self.rectToMulti()
             #    if event.key() == QtCore.Qt.ShiftModifier:
             #        modifiers = QtWidgets.QApplication.keyboardModifiers()
-            #        if not bool(modifiers & QtCore.Qt.AltModifier): # if alt and shift are both not pressed
+            #        if not bool(modifiers & QtCore.Qt.AltModifier): # if alt is not pressed
             #            self.rectToMulti()
             #    elif event.key() == QtCore.Qt.AltModifier:
             #        modifiers = QtWidgets.QApplication.keyboardModifiers()
-            #        if not bool(modifiers & QtCore.Qt.ShiftModifier): # if alt and shift are both not pressed
+            #        if not bool(modifiers & QtCore.Qt.ShiftModifier): # if shift is not pressed
             #            self.rectToMulti()
         except:
             pass
@@ -296,8 +363,11 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
             self.EditorSc.setTabWidth(4)
             self.EditorSc.setTabIndents(True)
             self.EditorSc.setAutoIndent(True)
-            self.EditorSc.setIndentationsUseTabs(True)
+            self.EditorSc.setIndentationsUseTabs(False)
             self.EditorSc.setUtf8(True)
+            self.EditorSc.setBraceMatching(True)
+            self.EditorSc.setBackspaceUnindents(True)
+            self.EditorSc.setEolMode(Qsci.QsciScintilla.EolUnix)
             #
             self.EditorSc.setScrollWidth(10)
             self.EditorSc.setScrollWidthTracking(True)
@@ -335,6 +405,43 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
             commands.find(Qsci.QsciCommand.CharLeftRectExtend).setKey(QtCore.Qt.AltModifier | QtCore.Qt.ShiftModifier | QtCore.Qt.Key_Left)
             commands.find(Qsci.QsciCommand.CharRightRectExtend).setKey(QtCore.Qt.AltModifier | QtCore.Qt.ShiftModifier | QtCore.Qt.Key_Right)
     
+    def setupEditorSc_Autocomplete(self, apiList:list[str]):
+        if self.QScintilla:
+            #try: self._EditorSc_ACapi.cancelPreparation() #NOTE: This leads to uncatchable crashes!
+            #except: pass
+            
+            if not apiList: apiList = []
+            self.EditorSc.setAutoCompletionCaseSensitivity(False)
+            self.EditorSc.setAutoCompletionReplaceWord(False)
+            self.EditorSc.setAutoCompletionSource(Qsci.QsciScintilla.AcsAll)
+            self.EditorSc.setAutoCompletionThreshold(1)
+            self.EditorSc.setCallTipsStyle(Qsci.QsciScintilla.CallTipsContext)
+            
+            self._EditorSc_ACapi = Qsci.QsciAPIs(self.Lexer.QSciSH)
+            
+            for ac in apiList:
+                self._EditorSc_ACapi.add(ac)
+            
+            #self._EditorSc_ACapi.add("testFunc1()")
+            #self._EditorSc_ACapi.add("testFunc2() A Test Func")
+            #self._EditorSc_ACapi.add("testFunc3(int arg_1)")
+            #self._EditorSc_ACapi.add("testFunc4(int arg_1) Another Test Func")
+            #self._EditorSc_ACapi.add("testFunc5(int arg_1,int arg_2,str arg_3) Yet another Test Func")
+            
+            self._EditorSc_ACapi.prepare() # This finalizes the API and prohibits all further changes
+            
+            #TODO: If self._EditorSc_ACapi already exists when calling this method the old one needs to be deleted first
+            #TODO: Call this method where appropriate to set up all methods in the namespace
+            #MAYBE: When calling this we might want to recreate the whole lexer to set up more highlighting
+            #MAYBE: If the apiList is complete we probably don't want to also add additionalKeywords as there would be duplicates
+            #FEATURE: When creating the apiList, mark functions as such
+    
+    def updateAutocomplete(self):
+        try:
+            self.setupEditorSc_Autocomplete(self.APIUpdater())
+        except:
+            NC(2,"Could not update autocomplete list",exc=True)
+    
     def setFont(self,font):
         font.setPointSize(App().font().pointSize())
         super(CodeEditorWidget, self).setFont(font)
@@ -371,6 +478,10 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
             self.EditorSc.setMatchedBraceForegroundColor(App().PythonLexerColours["Keyword"].color())
             self.EditorSc.setUnmatchedBraceBackgroundColor(App().Palette1.color(QtGui.QPalette.Active,QtGui.QPalette.Base))
             self.EditorSc.setUnmatchedBraceForegroundColor(App().PythonLexerColours["UnclosedString"].color())
+            
+            self.EditorSc.setCallTipsBackgroundColor(App().Palette1.color(QtGui.QPalette.Active,QtGui.QPalette.Base))
+            self.EditorSc.setCallTipsForegroundColor(App().Palette1.color(QtGui.QPalette.Active,QtGui.QPalette.Text))
+            self.EditorSc.setCallTipsHighlightColor(App().PythonLexerColours["Keyword"].color())
         if self.hasExecuteButton:
             try:
                 self.executeButton.setIcon(recolourIcon(self.style().standardIcon(QtWidgets.QStyle.SP_MediaPlay)))
@@ -402,9 +513,10 @@ class CodeEditorWidget(QtWidgets.QWidget): # https://stackoverflow.com/questions
 #endregion IDE General Widgets
 #region IDE Helper Widgets
 class _InspectWidget_memberItem(QtWidgets.QWidget):
-    def __init__(self,item,InspectWidget,parent=None):
+    def __init__(self,item,InspectWidget:'InspectWidget',fullName,parent=None):
         super(_InspectWidget_memberItem, self).__init__(parent)
-        self.string, self.item = item
+        self.String, self.Item = item
+        self.FullName:'str' = fullName
         self.RowHeightFactor = 1
         self.RowHeightSpacer = 10
         self.InspectWidget = InspectWidget
@@ -414,17 +526,17 @@ class _InspectWidget_memberItem(QtWidgets.QWidget):
         self.layout().setSpacing(0)
         #
         self._t_ret = None
-        self.buttons = []
+        self.Buttons = []
         self.RowHeight = QtGui.QFontMetrics(self.font()).height()*self.RowHeightFactor + self.RowHeightSpacer
         self.setFixedHeight(self.RowHeight)
         #
-        self.label = QtWidgets.QLabel(self.string,self)
+        self.label = QtWidgets.QLabel(self.String,self)
         self.label.setFixedHeight(self.RowHeight)
         self.layout().addWidget(self.label,0,0)
         #
         #self.Button_Info = Button(self,"I",lambda: self.showInfo())
         self.Button_Info = QtWidgets.QToolButton(self)
-        self.buttons.append(self.Button_Info)
+        self.Buttons.append(self.Button_Info)
         self.Button_Info.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_MessageBoxInformation))
         self.Button_Info.setFixedSize(self.RowHeight,self.RowHeight)
         self.Button_Info.setFocusPolicy(QtCore.Qt.NoFocus)
@@ -433,7 +545,7 @@ class _InspectWidget_memberItem(QtWidgets.QWidget):
         self.layout().addWidget(self.Button_Info,0,100)
         #
         self.Button_Zoom = QtWidgets.QToolButton(self)
-        self.buttons.append(self.Button_Zoom)
+        self.Buttons.append(self.Button_Zoom)
         self.Button_Zoom.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_ArrowUp))
         self.Button_Zoom.setFixedSize(self.RowHeight,self.RowHeight)
         self.Button_Zoom.setFocusPolicy(QtCore.Qt.NoFocus)
@@ -449,9 +561,9 @@ class _InspectWidget_memberItem(QtWidgets.QWidget):
         #self.Button_Help = QtWidgets.QToolButton(self)
         #
         try:
-            if hasattr(self.item,"__call__"):
+            if hasattr(self.Item,"__call__"):
                 self.Button_Call = QtWidgets.QToolButton(self)
-                self.buttons.append(self.Button_Call)
+                self.Buttons.append(self.Button_Call)
                 self.Button_Call.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_ArrowRight))
                 self.Button_Call.setFixedSize(self.RowHeight,self.RowHeight)
                 self.Button_Call.setFocusPolicy(QtCore.Qt.NoFocus)
@@ -465,10 +577,10 @@ class _InspectWidget_memberItem(QtWidgets.QWidget):
     
     def showInfo(self):
         try:
-            text = f"{self.string}\nType: {type(self.item)}\n{self.stringRep(Format = True)}"
+            text = f"{self.String}\nType: {type(self.Item)}\n{self.stringRep(Format = True)}"
             try:
-                if self.item.__doc__ != "":
-                    text += f"\nDoc:\n{self.item.__doc__}"
+                if self.Item.__doc__ != "":
+                    text += f"\nDoc:\n{self.Item.__doc__}"
             except:
                 pass
             self.InspectWidget.DisplayWidget.setPlainText(text)
@@ -478,7 +590,7 @@ class _InspectWidget_memberItem(QtWidgets.QWidget):
     def stringRep(self, item = "no strItem given", Format = True): #TODO: Improve Formatting
         try:
             if item == "no strItem given":
-                item = self.item
+                item = self.Item
             strItem = str(item)
             if len(strItem) >= 4e6:
                 # if the String is too big we don't bother processing it
@@ -501,31 +613,31 @@ class _InspectWidget_memberItem(QtWidgets.QWidget):
                 if Format and (len(string)>=40 or len(string.splitlines())>1): string = "\n"+string+"\n\n\n"
         except:
             NC(2,"Error while extracting string",exc=True)
-            string = str(self.item)
+            string = str(self.Item)
             if Format: string = "\n"+string+"\n\n\n"
         if Format: string = "\nString Representation: "+string
         return string
     
     def showCode(self):
-        pass
+        pass #TODO: InspectWidget.showCode
     
     def showHelp(self):
-        pass
+        pass #TODO: InspectWidget.showHelp
     
     def zoom(self):
-        self.InspectWidget.zoom(self.string)
+        self.InspectWidget.zoom(self.String)
     
     def callMethod(self):
-        proceed = False#QtWidgets.QMessageBox.question(None,"Are you sure",f"Do you really want to call the method \"{self.string}\"?") == QtWidgets.QMessageBox.Yes
-        args, proceed = QtWidgets.QInputDialog.getText(self,"Are you sure?",f"Do you really want to call the method \"{self.string}\"?\nIf so, do you want to call it with arguments?")
+        proceed = False#QtWidgets.QMessageBox.question(None,"Are you sure",f"Do you really want to call the method \"{self.String}\"?") == QtWidgets.QMessageBox.Yes
+        args, proceed = QtWidgets.QInputDialog.getText(self,"Are you sure?",f"Do you really want to call the method \"{self.String}\"?\nIf so, do you want to call it with arguments?")
         if not proceed: return
         try:
-            exec(f"_self_self._t_ret = _self_self.item({args})", self.InspectWidget.Globals, {"self":self.InspectWidget.window(),"_self_self":self})
-            #self._t_ret = self.item()
+            exec(f"_self_self._t_ret = _self_self.Item({args})", self.InspectWidget.Globals, {"self":self.InspectWidget.window(),"_self_self":self})
+            #self._t_ret = self.Item()
         except:
-            self._t_ret = sys.exc_info()
+            self._t_ret = sys.exc_info() #MAYBE: improve error output
         try:
-            text = f"{self.string}\nReturn Type: {type(self._t_ret)}\n{self.stringRep(item = self._t_ret, Format = True)}"
+            text = f"{self.String}\nReturn Type: {type(self._t_ret)}\n{self.stringRep(item = self._t_ret, Format = True)}"
             self.InspectWidget.DisplayWidget.setPlainText(text)
         except:
             NC(1,"Could not show return value",exc=True)
@@ -536,7 +648,7 @@ class _InspectWidget_memberItem(QtWidgets.QWidget):
             self.RowHeight = QtGui.QFontMetrics(self.font()).height()*self.RowHeightFactor + self.RowHeightSpacer
             self.setFixedHeight(self.RowHeight)
             self.label.setFixedHeight(self.RowHeight)
-            for i in self.buttons:
+            for i in self.Buttons:
                 i.setFixedSize(self.RowHeight,self.RowHeight)
         return super(_InspectWidget_memberItem, self).eventFilter(source, event)
 
@@ -551,7 +663,7 @@ class _MemberListWidget(QtWidgets.QListWidget):
                 SelectedItems = self.selectedItems()
                 if len(SelectedItems)==1:
                     item = SelectedItems[0]
-                    QtWidgets.QApplication.clipboard().setText(self.itemWidget(item).string)
+                    QtWidgets.QApplication.clipboard().setText(self.itemWidget(item).String)
                     event.accept()
                     return
             super(_MemberListWidget, self).keyPressEvent(event)
@@ -564,7 +676,7 @@ class _MemberListWidget(QtWidgets.QListWidget):
 #CRITICAL: Validate (should already be in) self should refer to the window instead of the widget for easier navigation
 
 class ConsoleWidget(QtWidgets.QSplitter):
-    def __init__(self, parent = None, additionalKeywords=None):
+    def __init__(self, parent = None, additionalKeywords=None, automaticallySetUpAutoComplete=True):
         """
         TODO: Write Documentation
         """
@@ -585,12 +697,12 @@ class ConsoleWidget(QtWidgets.QSplitter):
         font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
         self.Console = CodeEditorWidget(self,additionalKeywords=self.additionalKeywords()+additionalKeywords,
                                         ExecuteButton=True, ExecuteButtonToolTip="Execute the code",
-                                        CheckBox = True, CheckBoxToolTip = "If checked the locals will be persistend between executions.\nThus if not checked the locals will be cleared before and after execution."
+                                        CheckBox = True, CheckBoxToolTip = "If checked the locals will be persistend between executions.\nThus if not checked the locals will be cleared before and after execution.",
+                                        APIList=self.getAPIList(),
+                                        APIUpdater=lambda: self.getAPIList(),APIUpdateButton=True,automaticallySetUpAutoComplete=automaticallySetUpAutoComplete,
                                         )
         self.Console.setFont(font)
         self.Console.setText("# TODO: Write some introductory text here.\n")
-        
-        #TODO: Load the and the class members to the auto complete of self.Console
         
         self.DisplayWidget = QtWidgets.QPlainTextEdit(self)
         self.DisplayWidget.setObjectName("DisplayWidget")
@@ -629,7 +741,7 @@ class ConsoleWidget(QtWidgets.QSplitter):
             self.Globals = globals()
         else:
             self.Globals = Globals
-        #TODO: Update autocomplete
+        self.Console.updateAutocomplete()
     
     def setLocals(self, Locals = {}):
         """
@@ -649,6 +761,27 @@ class ConsoleWidget(QtWidgets.QSplitter):
         """
         self.updateLocals = function
     
+    def getSpecialLocals(self):
+        return {
+            "app"     : App() ,
+            "window"  : App().MainWindow ,
+            "mw"      : App().MainWindow ,
+            "self"    : self.window() ,
+            "display" : self.display ,
+            "dpl"     : self.dpl ,
+            "dir"     : self.dir ,
+            "code"    : self.code ,
+            "help"    : self.help ,
+            "getPath" : lambda mustExist=False: getPath(mustExist) ,
+            }
+    
+    def getAPIList(self):
+        l = set()
+        d = dict({**builtins.__dict__, **self.Locals, **self.Globals, **self.LocalsExternal, **self._LocalsExternal})
+        d.update(self.getSpecialLocals())
+        createAPIList(d,l)
+        return l
+    
     def executeCode(self):
         if self.updateLocals: self._setLocals(self.updateLocals())
         input_text = self.Console.text()
@@ -657,23 +790,14 @@ class ConsoleWidget(QtWidgets.QSplitter):
                 self.Locals = {}
             self.Locals.update(self.Globals)
             # Set app and window for the local dictionary so that they can be used in the execution
-            self.Locals.update({
-                "app"     : App() ,
-                "window"  : App().MainWindow ,
-                "mw"      : App().MainWindow ,
-                "self"    : self.window() ,
-                "display" : self.display ,
-                "dpl"     : self.dpl ,
-                "dir"     : self.dir ,
-                "code"    : self.code ,
-                "help"    : self.help ,
-                "getPath" : lambda mustExist=False: getPath(mustExist) ,
-                })
+            self.Locals.update(self.getSpecialLocals())
             self.Locals.update(self.LocalsExternal)
             self.Locals.update(self._LocalsExternal)
             #NOTE: Having locals and globals be the same dictionary allows importing modules and then using them in functions
             # as well as using global variables in function, etc.
             exec(input_text, self.Locals, self.Locals)
+            if self.Console.CheckBox.checkState() or input_text.find("import ")>=0:
+                self.Console.updateAutocomplete()
             if not self.Console.CheckBox.checkState():
                 self.Locals = {}
         except:
@@ -736,6 +860,7 @@ class ConsoleWidget(QtWidgets.QSplitter):
         return self.Console.toPlainText()
 
 class InspectWidget(QtWidgets.QWidget):
+    #TODO: Add import widget that allows importing modules to inspect them (and handles this for the MethodBrowserWidget to update the OverloadWidget accordingly)
     #TODO: Add new tab for inspection of items with a gui for self.help, self.dir and self.code
     #TODO: Make Documentation that is accessible in the Window (MAYBE: New tab with explanations)
     # ### InspectWidget ###
@@ -837,7 +962,6 @@ class InspectWidget(QtWidgets.QWidget):
             self.Globals = globals()
         else:
             self.Globals = Globals
-        #TODO: Update autocomplete
     
     def eventFilter(self, source, event):
         # type: (QtWidgets.QWidget|_MemberListWidget, QtCore.QEvent|QtGui.QKeyEvent) -> bool
@@ -891,7 +1015,7 @@ class InspectWidget(QtWidgets.QWidget):
     def displayMembers(self):
         for member in self._temp_members_dict.items():
             itemN = QtWidgets.QListWidgetItem()
-            widget = _InspectWidget_memberItem(member,self,self.MemberList)
+            widget = _InspectWidget_memberItem(member,self,self.NameInput.text()+"."+member[0] if self.NameInput.text() else member[0],self.MemberList)
             itemN.setSizeHint(widget.sizeHint())
             self.MemberList.addItem(itemN)
             self.MemberList.setItemWidget(itemN, widget)
@@ -957,10 +1081,10 @@ class InspectWidget(QtWidgets.QWidget):
             i.setSizeHint(self.MemberList.itemWidget(i).sizeHint())
 
 
-class OverloadWidget(QtWidgets.QWidget): #CRITICAL: Add ability to overload and add functions
-    method: types.MethodType
-    target: types.MethodType
-    targetObject: object
+class OverloadWidget(QtWidgets.QWidget): #FEATURE: Add ability to overload and add functions
+    Method: types.MethodType
+    Target: types.MethodType
+    TargetObject: object
     Static: bool
     Static_ClassOverwrite: bool
     def __init__(self, parent = None, method = None, name = "", _class = None):
@@ -978,11 +1102,12 @@ class OverloadWidget(QtWidgets.QWidget): #CRITICAL: Add ability to overload and 
         self.layout().setObjectName("gridLayout")
         self.layout().setContentsMargins(0,0,0,0)
         self._TempCode = ""
-        self.lastHighlightColour = "Red"
+        self.LastHighlightColour = "Red"
         self.Static = not method is None
         self.Static_ClassOverwrite = not _class is None
         self.MethodGlobals = globals()
         self.Globals = globals()
+        self.MethodBrowserWindow = None
         if self.Static:
             if name == "":
                 try:
@@ -990,39 +1115,59 @@ class OverloadWidget(QtWidgets.QWidget): #CRITICAL: Add ability to overload and 
                 except:
                     NC(2,"Could not load name",exc=sys.exc_info(),input=method)
             self.Label = QtWidgets.QLabel(name,self)
-            self.layout().addWidget(self.Label,0,0)
-            self.method = method
-            self.target = method
+            self.layout().addWidget(self.Label,0,0,1,2)
+            self.Method = method
+            self.Target = method
             if _class is None:
-                self.targetObject = self.target.__self__
+                self.TargetObject = self.Target.__self__
             else:
-                self.targetObject = _class
+                self.TargetObject = _class
         else:
+            self.BrowseButton = Button(self,"Browse",lambda: self.browse())
+            self.BrowseButton.setToolTip(self.applyCode.__doc__)
+            self.BrowseButton.setToolTipDuration(0)
+            self.layout().addWidget(self.BrowseButton,0,0)
             self.NameInput = LineEdit(self)
             #TODO: Add tooltip that BRIEFLY explains how to input methods.
             # The tooltip should NOT mention that the code code is executed in this widget and not in the window.
             # However the HELP tab of the code execution window SHOULD mention this and SHOULD give a more complete explanation.
-            self.layout().addWidget(self.NameInput,0,0)
+            self.layout().addWidget(self.NameInput,0,1)
             self.NameInput.returnPressed.connect(lambda: self.loadCode())
-            self.method = None
-            self.target = None
-            self.targetObject = None
-        self.loadButton = Button(self,"Load Code",lambda: self.loadCode())
-        self.layout().addWidget(self.loadButton,0,1)
-        self.applyButton = Button(self,"Apply Code")
-        self.applyButton.setToolTip(self.applyCode.__doc__)
-        self.applyButton.setToolTipDuration(0)
-        self.layout().addWidget(self.applyButton,0,2)
-        self.Console = CodeEditorWidget(self,additionalKeywords=["self","NC"],ExecuteButton=False)
-        self.layout().addWidget(self.Console, 1, 0, 1, 3)
-        self.applyButton.clicked.connect(lambda: self.Console.sendExecute())
+            self.Method = None
+            self.Target = None
+            self.TargetObject = None
+        self.LoadButton = Button(self,"Load Code",lambda: self.loadCode())
+        self.layout().addWidget(self.LoadButton,0,2)
+        self.ApplyButton = Button(self,"Apply Code")
+        self.ApplyButton.setToolTip(self.applyCode.__doc__)
+        self.ApplyButton.setToolTipDuration(0)
+        self.layout().addWidget(self.ApplyButton,0,3)
+        self.Console = CodeEditorWidget(self,additionalKeywords=["self","NC"],ExecuteButton=False,
+                                        APIList=self.getAPIList(),APIUpdater=lambda: self.getAPIList(),APIUpdateButton=True,automaticallySetUpAutoComplete=False,
+                                        )
+        self.layout().addWidget(self.Console, 1, 0, 1, 4)
+        self.ApplyButton.clicked.connect(lambda: self.Console.sendExecute())
         self.Console.S_Execute.connect(lambda: self.applyCode())
         if self.Static:
             self.loadCode()
         else:
             self.highlightInput("Red")
             self.NameInput.textChanged.connect(lambda: self.highlightInput("Yellow"))
-            App().S_ColourChanged.connect(lambda: self.highlightInput(self.lastHighlightColour))
+            App().S_ColourChanged.connect(lambda: self.highlightInput(self.LastHighlightColour))
+    
+    def browse(self):
+        try:
+            if self.MethodBrowserWindow == None:
+                self.MethodBrowserWindow = MethodBrowserWindow(self)
+            self.MethodBrowserWindow.InspectWidget.setGlobals(self.Globals)
+            self.MethodBrowserWindow.show()
+            App().processEvents()
+            self.MethodBrowserWindow.positionReset()
+            App().processEvents()
+            self.MethodBrowserWindow.activateWindow()
+        except:
+            self.MethodBrowserWindow = None
+            NC(exc=True)
     
     def highlightInput(self,c="Red"):
         # type: (str) -> None
@@ -1031,7 +1176,7 @@ class OverloadWidget(QtWidgets.QWidget): #CRITICAL: Add ability to overload and 
         This makes it easy to see if it is save to apply the code. \n
         The code can be applied regardless of the colour to not hinder creativity.
         """
-        self.lastHighlightColour = c
+        self.LastHighlightColour = c
         if not self.Static:
             pal = QtGui.QPalette(self.palette())
             brush = App().PenColours[c]
@@ -1050,44 +1195,75 @@ class OverloadWidget(QtWidgets.QWidget): #CRITICAL: Add ability to overload and 
             self.Globals = globals()
         else:
             self.Globals = Globals
-        #TODO: Update autocomplete
+        
+        if self.MethodBrowserWindow != None:
+            self.MethodBrowserWindow.InspectWidget.setGlobals(self.Globals)
+        
+        self.Console.updateAutocomplete()
+    
+    def getAPIList(self):
+        l = set()
+        d = dict({**self.MethodGlobals,"_self_self":self,"types":types,"sys":sys})
+        try:
+            if self.Method is not None:
+                try:
+                    d["self"] = self.Method.__self__
+                except:
+                    if not self.Static:
+                        exec(f"try:\n\t_self_self.Target = {self.NameInput.text()}\nexcept:\n\t_self_self.Target = None\ntry:\n\t_self_self.TargetObject = "+self.NameInput.text().rsplit(".",1)[0]+"\nexcept:\n\t_self_self.TargetObject = None", self.Globals, {"self":self.window(),"_self_self":self})
+                    if not inspect.isclass(self.TargetObject) or self.TargetObject is not None:
+                        d["self"] = self.TargetObject
+                    else:
+                        NC(2,"Could not load autocomplete list for \"self\"",exc=True)
+        except:
+            NC(2,"Could not load autocomplete list for \"self\"",exc=True)
+        createAPIList(d,l)
+        return l
     
     def loadCode(self):
         """
         Loads the code of the method that is named in the NameInput and displays it. \n
         Also loads the globals that are connected to this method. \n
-        If this was successful the outline of the NameInput turns green.
+        If this was successful the outline of the NameInput turns green. \n
+        Returns True if successful, else False
         """
         try:
             if not self.Static:
-                exec("_self_self.method = "+self.NameInput.text(), self.Globals, {"self":self.window(),"_self_self":self})
+                exec("_self_self.Method = "+self.NameInput.text(), self.Globals, {"self":self.window(),"_self_self":self})
             try:
-                if not self.Static_ClassOverwrite:
-                    exec("_self_self._TempCode = \"\\n\"+_self_self.method.__self__._Code_Overwrite_"+self.method.__name__ , self.Globals, {"self":self.window(),"_self_self":self})
-                else:
-                    exec("_self_self._TempCode = \"\\n\"+_self_self.targetObject._Code_Overwrite_"+self.method.__name__ , self.Globals, {"self":self.window(),"_self_self":self})
+                try:
+                    if not self.Static_ClassOverwrite:
+                        exec("_self_self._TempCode = \"\\n\"+_self_self.Method.__self__._Code_Overwrite_"+self.Method.__name__ , self.Globals, {"self":self.window(),"_self_self":self})
+                    else:
+                        exec("_self_self._TempCode = \"\\n\"+_self_self.TargetObject._Code_Overwrite_"+self.Method.__name__ , self.Globals, {"self":self.window(),"_self_self":self})
+                except:
+                    exec("_self_self._TempCode = \"\\n\"+"+self.NameInput.text().rsplit(".",1)[0]+"._Code_Overwrite_"+self.Method.__name__ , self.Globals, {"self":self.window(),"_self_self":self})
                 code = self._TempCode
             except:
-                code = "\n"+inspect.getsource(self.method)
+                code = "\n"+inspect.getsource(self.Method)
             for _ in range(0,5):
                 # Filter out leading tabs and spaces.
                 # Do several passes in case a class definition is indented but not infinite passes to avoid endless loops.
                 # (I can conceive of many ways that could lead to one or both if cases evaluating to True while replace does not actually perform any changes.
-                #   All of these are far too uncommon to warrent handling and most make the code invalid anyways.)
+                #   All of these are far too uncommon to warrant handling and most make the code invalid anyways.)
                 # textwrap.dedent is not used because empty lines should not be normalized to just a newline character but instead be dedented like all other lines
                 if "    def" in code and not True in [s.startswith("def") for s in code.splitlines()]:
                     code = code.replace("\n    ","\n")
                 if "\tdef" in code and not True in [s.startswith("def") for s in code.splitlines()]: # Not using elif in case strings containing "def" with leading spaces/tabs are used
                     code = code.replace("\n\t","\n")
             self.Console.setText("# Use ctrl+return to confirm your code changes"+code)
-            self.MethodGlobals = self.method.__globals__ #TODO: Load these globals and the class members to the auto complete of self.Console
+            self.MethodGlobals = self.Method.__globals__
             self.highlightInput("Green")
+            self.Console.updateAutocomplete()
         except:
-            method = str(self.method) if self.Static else self.NameInput.text()
+            method = str(self.Method) if self.Static else self.NameInput.text()
             NC(1,"Could not load code",exc=sys.exc_info(),input=method)
             self.highlightInput("Red")
+            return False
+        else:
+            return True
     
-    def applyCode(self):
+    def applyCode(self): #FEATURE: Edit Functions
         """
         Overwrites the method currently named in the NameInput with the method currently entered in the Console using the globals that where loaded when loadCode was last called. \n
         Alternatively adds a new method to the object or class if the method does not currently exist.
@@ -1104,11 +1280,11 @@ class OverloadWidget(QtWidgets.QWidget): #CRITICAL: Add ability to overload and 
         ovw,new,cow,cnw = code,code,code,code
         try:
             if not self.Static:
-                exec(f"try:\n\t_self_self.target = {self.NameInput.text()}\nexcept:\n\t_self_self.target = None\ntry:\n\t_self_self.targetObject = "+self.NameInput.text().rsplit(".",1)[0]+"\nexcept:\n\t_self_self.targetObject = None", self.Globals, {"self":self.window(),"_self_self":self})
+                exec(f"try:\n\t_self_self.Target = {self.NameInput.text()}\nexcept:\n\t_self_self.Target = None\ntry:\n\t_self_self.TargetObject = "+self.NameInput.text().rsplit(".",1)[0]+"\nexcept:\n\t_self_self.TargetObject = None", self.Globals, {"self":self.window(),"_self_self":self})
             ovw,new,cow,cnw = self.assembleMethod()
             ovwExc,newExc,cowExc,cnwExc = None,None,None,None
             #MAYBE: try reloading the globals here? and load the globals of __init__ in case it is a new method?
-            if not inspect.isclass(self.targetObject):
+            if not inspect.isclass(self.TargetObject):
                 try:
                     exec(ovw,self.MethodGlobals,{"self":self.window(),"_self_self":self,"types":types,"sys":sys})
                 except:
@@ -1135,33 +1311,33 @@ class OverloadWidget(QtWidgets.QWidget): #CRITICAL: Add ability to overload and 
         except:
             NC(1,"Could not apply code",exc=sys.exc_info(),input=ovw)
     
-    def assembleMethod(self):
+    def assembleMethod(self): #FEATURE: Edit Functions
         """
         This is a helper function for applyCode that puts together the code necessary for overwriting the method with (or adding) the new one.
         """
         methodName1 = self.Console.text().split("def ",1)[1].split("(",1)[0].strip()
         if not self.Static_ClassOverwrite:
-            className1 = "vars(sys.modules[_self_self.target.__module__])[_self_self.target.__qualname__.rsplit(\".\",1)[0]]"
+            className1 = "vars(sys.modules[_self_self.Target.__module__])[_self_self.Target.__qualname__.rsplit(\".\",1)[0]]"
         else:
-            className1 = "_self_self.targetObject"
+            className1 = "_self_self.TargetObject"
         if not self.Static:
             methodName2 = self.NameInput.text().rsplit(".",1)[1]
             #className2  = self.NameInput.text().rsplit(".",1)[0]
-            className2  = "_self_self.targetObject"
+            className2  = "_self_self.TargetObject"
         else:
-            methodName2 = self.target.__name__
+            methodName2 = self.Target.__name__
             className2  = className1 # This would cause an error but this case should not be possible anyways... maybe investigate this case but it should be impossible that we use this.
         try:
             # OVerWrite
-            ovw = self.Console.text()+f"\nfunctype=type(_self_self.target)\n_self_self.target.__self__.{self.target.__name__} = functype({methodName1}, _self_self.target.__self__)"
-            ovw+= "\nsetattr(_self_self.target.__self__,\"_Code_Overwrite_\"+_self_self.target.__name__, \"\"\""+ ( self.Console.text().split("\n",1)[1] if self.Console.text().startswith("#") else self.Console.text() ).replace("\\","\\\\").replace("\n","\\n").replace("\"","\\\"").replace("\'","\\\'")+"\"\"\")"
+            ovw = self.Console.text()+f"\nfunctype=type(_self_self.Target)\n_self_self.Target.__self__.{self.Target.__name__} = functype({methodName1}, _self_self.Target.__self__)"
+            ovw+= "\nsetattr(_self_self.Target.__self__,\"_Code_Overwrite_\"+_self_self.Target.__name__, \"\"\""+ ( self.Console.text().split("\n",1)[1] if self.Console.text().startswith("#") else self.Console.text() ).replace("\\","\\\\").replace("\n","\\n").replace("\"","\\\"").replace("\'","\\\'")+"\"\"\")"
         except:
             ovw = "raise Exception(\"The object does not have this method yet.\")" # This exception will lead to the new-case.
         # NEW
-        new = self.Console.text()+f"\nfunctype=types.MethodType\n_self_self.targetObject.{methodName1} = functype({methodName1}, _self_self.targetObject)"
-        new+= f"\nsetattr(_self_self.targetObject,\"_Code_Overwrite_{methodName1}\", \"\"\""+ ( self.Console.text().split("\n",1)[1] if self.Console.text().startswith("#") else self.Console.text() ).replace("\\","\\\\").replace("\n","\\n").replace("\"","\\\"").replace("\'","\\\'")+"\"\"\")"
+        new = self.Console.text()+f"\nfunctype=types.MethodType\n_self_self.TargetObject.{methodName1} = functype({methodName1}, _self_self.TargetObject)"
+        new+= f"\nsetattr(_self_self.TargetObject,\"_Code_Overwrite_{methodName1}\", \"\"\""+ ( self.Console.text().split("\n",1)[1] if self.Console.text().startswith("#") else self.Console.text() ).replace("\\","\\\\").replace("\n","\\n").replace("\"","\\\"").replace("\'","\\\'")+"\"\"\")"
         # Class OverWrite
-        cow = self.Console.text()+f"\nqualname_temp = _self_self.target.__qualname__\n{className1}.{methodName2} = {methodName1}" # className1 will cause an exception if it does not have the method. This then leads to the cnw-case.
+        cow = self.Console.text()+f"\nqualname_temp = _self_self.Target.__qualname__\n{className1}.{methodName2} = {methodName1}" # className1 will cause an exception if it does not have the method. This then leads to the cnw-case.
         cow+= f"\n{className1}.{methodName2}.__qualname__ = qualname_temp" # The __qualname__ of a function that is bound to a class does not include the class name because it is still a function. But since we need it to include the class name we ensure that it is added.
         cow+= f"\n{className1}._Code_Overwrite_{methodName2} = \"\"\""+ ( self.Console.text().split("\n",1)[1] if self.Console.text().startswith("#") else self.Console.text() ).replace("\\","\\\\").replace("\n","\\n").replace("\"","\\\"").replace("\'","\\\'")+"\"\"\""
         # Class NeW
@@ -1176,7 +1352,7 @@ class OverloadWidget(QtWidgets.QWidget): #CRITICAL: Add ability to overload and 
         try:
             code = "Not Evaluated yet"
             if self.Static:
-                code = self.assembleMethod_old(self.target)
+                code = self.assembleMethod_old(self.Target)
             else:
                 code = self.assembleMethod_old(self.NameInput.text())
             exec(code,self.MethodGlobals,{"self":self})
@@ -1187,6 +1363,118 @@ class OverloadWidget(QtWidgets.QWidget): #CRITICAL: Add ability to overload and 
         r = self.Console.text()+"\nfunctype=type("+target+")\n"+target+" = functype("+self.Console.text().split("def ",1)[1].split("(",1)[0]+", "+target+".__self__)"
         r+= "\nsetattr("+target+".__self__,\"_Code_Overwrite_\"+"+target+".__name__, \"\"\""+ ( self.Console.text().split("\n",1)[1] if self.Console.text().startswith("#") else self.Console.text() ).replace("\\","\\\\").replace("\n","\\n").replace("\"","\\\"").replace("\'","\\\'")+"\"\"\")"
         return r
+
+class _InspectWidget_memberItem_methodBrowser(_InspectWidget_memberItem):
+    def __init__(self, item, InspectWidget:'MethodBrowserWidget',fullName, parent=None):
+        super().__init__(item, InspectWidget, fullName, parent)
+        self.InspectWidget:'MethodBrowserWidget' = InspectWidget
+        self.Button_Select = None
+        try:
+            if (inspect.isfunction(self.Item) or inspect.ismethod(self.Item)):
+                try:
+                    found_code = bool(inspect.getsource(self.Item))
+                except:
+                    found_code = eval("hasattr("+self.FullName.rsplit(".",1)[0]+f",\"_Code_Overwrite_{self.String}\")",self.Item.__globals__) #FEATURE: Edit Functions
+                if found_code:
+                    self.Button_Select = QtWidgets.QToolButton(self)
+                    self.Buttons.append(self.Button_Select)
+                    self.Button_Select.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_DialogOkButton))
+                    self.Button_Select.setFixedSize(self.RowHeight,self.RowHeight)
+                    self.Button_Select.setFocusPolicy(QtCore.Qt.NoFocus)
+                    self.Button_Select.setToolTip("Select this method for editing\nWarning: This button can also appear for Functions but only Methods can be edited at the moment!") #FEATURE: Edit Functions
+                    self.Button_Select.clicked.connect(lambda: self.selectMethod())
+                    self.layout().addWidget(self.Button_Select,0,90)
+        except:
+            pass
+    
+    def selectMethod(self):
+        self.InspectWidget.MethodBrowserWindow.OverloadWidget.NameInput.setText(self.FullName)
+        self.InspectWidget.MethodBrowserWindow.OverloadWidget.loadCode()
+
+class MethodBrowserWidget(InspectWidget):
+    def __init__(self, parent:'MethodBrowserWindow'=None):
+        self.MethodBrowserWindow = parent
+        super().__init__(parent)
+    
+    def displayMembers(self):
+        # We go through the list Multiple times to sort the list as Class->Method/Function->Module
+        for member in self._temp_members_dict.items():
+            if inspect.isclass(member[1]):
+                self._displayMemberHelper(member)
+        for member in self._temp_members_dict.items():
+            if inspect.ismethod(member[1]) or inspect.isfunction(member[1]):
+                self._displayMemberHelper(member)
+        for member in self._temp_members_dict.items():
+            if inspect.ismodule(member[1]):
+                self._displayMemberHelper(member)
+        self.updateListUnitGeometry()
+    
+    def _displayMemberHelper(self, member):
+        itemN = QtWidgets.QListWidgetItem()
+        widget = _InspectWidget_memberItem_methodBrowser(member,self,self.NameInput.text()+"."+member[0] if self.NameInput.text() else member[0],self.MemberList)
+        itemN.setSizeHint(widget.sizeHint())
+        self.MemberList.addItem(itemN)
+        self.MemberList.setItemWidget(itemN, widget)
+
+class MethodBrowserWindow(AWWF):
+    def __init__(self, parent:'OverloadWidget'=None, IncludeTopBar=True, initTopBar=True, IncludeStatusBar=True, IncludeErrorButton=False, FullscreenHidesBars=False):
+        self.OverloadWidget:OverloadWidget = parent
+        super().__init__(parent, IncludeTopBar, initTopBar, IncludeStatusBar, IncludeErrorButton, FullscreenHidesBars)
+        self.setWindowTitle("Overload Widget - Method Browser")
+        self.StandardSize = (700, 700)
+        self.resize(*self.StandardSize)
+        self.setWindowIcon(QtWidgets.QApplication.style().standardIcon(QtWidgets.QStyle.SP_ComputerIcon))
+        self.InspectWidget = MethodBrowserWidget(self)
+        self.setCentralWidget(self.InspectWidget)
+    
+    def close(self):
+        self.OverloadWidget.MethodBrowserWindow = None
+        return super().close()
+
+class _InspectWidget_memberItem_mEdit(_InspectWidget_memberItem_methodBrowser):
+    def __init__(self, item, InspectWidget:'InspectWidget_mEdit',fullName, parent=None):
+        super().__init__(item, InspectWidget, fullName, parent)
+        self.InspectWidget:'InspectWidget_mEdit' = InspectWidget
+        if self.Button_Select:
+            self.Button_Select.clicked.connect(lambda: self.selectMethod())
+            self.Button_Select.setToolTip("Edit the source code of this method\nWarning: This button can also appear for Functions but only Methods can be edited at the moment!") #FEATURE: Edit Functions
+    
+    def selectMethod(self):
+        self.InspectWidget.IDE.OverloadWidget.NameInput.setText(self.FullName)
+        self.InspectWidget.IDE.OverloadWidget.loadCode()
+        self.InspectWidget.IDE.TabWidget.setCurrentWidget(self.InspectWidget.IDE.OverloadWidget)
+
+class InspectWidget_mEdit(InspectWidget):
+    def __init__(self, parent:'exec_Window'=None):
+        self.IDE = parent
+        super().__init__(parent)
+    
+    def displayMembers(self):
+        for member in self._temp_members_dict.items():
+            itemN = QtWidgets.QListWidgetItem()
+            widget = _InspectWidget_memberItem_mEdit(member,self,self.NameInput.text()+"."+member[0] if self.NameInput.text() else member[0],self.MemberList)
+            itemN.setSizeHint(widget.sizeHint())
+            self.MemberList.addItem(itemN)
+            self.MemberList.setItemWidget(itemN, widget)
+        self.updateListUnitGeometry()
+
+class ClassEditorWidget(QtWidgets.QTabWidget):
+    def __init__(self, parent: 'QtWidgets.QWidget', _class:'type'):
+        super().__init__(parent)
+        self.Class = _class
+        self.EditorWidgets:'list[OverloadWidget]' = []
+        self._loadTabs()
+    
+    def _loadTabs(self):
+        for k,v in dict(self.Class.__dict__).items():
+            #if isinstance(v, types.MethodType):
+            if hasattr(v,'__call__'):
+                try:
+                    if inspect.getsource(v):
+                        w = OverloadWidget(self, v, k, self.Class)
+                        self.addTab(w, k)
+                except OSError:
+                    pass
 
 class PlotWidget(QtWidgets.QWidget):
     def __init__(self, parent: typing.Optional['QtWidgets.QWidget'] = None) -> None:
@@ -1248,12 +1536,18 @@ class exec_Window(AWWF):
             self.OverloadWidget.Console.setFont(font)
             
             # Console #REM#
-            self.ConsoleWidget = ConsoleWidget(self,["Plot","draw","clear","plot"])
-            self.ConsoleWidget.setLocals({"Plot":lambda:self.Plot,"draw":lambda:self.Plot.draw(),"clear":lambda:self.Plot.clear(),"plot":lambda *args,**wargs:self.Plot.plot(*args,**wargs)})
+            self.ConsoleWidget = ConsoleWidget(self,["Plot","draw","clear","plot","hist","scatter"],automaticallySetUpAutoComplete=False)
+            self.ConsoleWidget.setLocals({"Plot":lambda:self.Plot,
+                                            "draw":lambda:self.Plot.draw(),
+                                            "clear":lambda:self.Plot.clear(),
+                                            "plot":lambda *args,**wargs:self.Plot.plot(*args,**wargs),
+                                            "hist":lambda *args,**wargs:self.Plot.Canvas.ax.hist(*args,**wargs),
+                                            "scatter":lambda *args,**wargs:self.Plot.Canvas.ax.scatter(*args,**wargs),
+                                            })
             self.TabWidget.addTab(self.ConsoleWidget,"Console")
             
             # Inspect #TODO
-            self.InspectWidget = InspectWidget(self)
+            self.InspectWidget = InspectWidget_mEdit(self)
             self.InspectWidget.setObjectName("InspectWidget")
             self.TabWidget.addTab(self.InspectWidget,"Inspect")
             
@@ -1292,6 +1586,7 @@ class exec_Window(AWWF):
             self.setAutoFillBackground(True)
             self.setupHelpTexts()
             self.installEventFilter(self)
+            QtCore.QTimer.singleShot(500, lambda:self.ConsoleWidget.Console.updateAutocomplete())
         except:
             NC(exc=sys.exc_info(),win=self.windowTitle(),func="exec_Window.__init__")
     
@@ -1300,24 +1595,24 @@ class exec_Window(AWWF):
         if event.type() == 6: # QtCore.QEvent.KeyPress
             if event.key() == QtCore.Qt.Key_F1:
                 if self.InitialHelpWindowOpening:
-                    App().showWindow_Help(self.windowTitle())
+                    App().showWindow_Help(["AGeLib",self.windowTitle()])
                     self.InitialHelpWindowOpening = False
-                else: App().showWindow_Help(f"{self.windowTitle()}: {self.TabWidget.tabText(self.TabWidget.currentIndex())}")
+                else: App().showWindow_Help(["AGeLib",self.windowTitle(),self.TabWidget.tabText(self.TabWidget.currentIndex())])
                 return True
         return super(exec_Window, self).eventFilter(source, event) # let the normal eventFilter handle the event
     
     def setupHelpTexts(self):
         self.InitialHelpWindowOpening = True
         help_text = "This is the AGeIDE.\nThis Window allows full developer access to the running program." #TODO: More Text
-        App().HelpWindow.addHelpCategory(self.windowTitle(),help_text,{
-            self.windowTitle()+": Overload" : "The Overload tab allows you to overload any method in the current program.\n"+
-                                            "The changes are only temporary and are lost when the program ends.", #TODO: More Text; describe behaviour; describe operation modes (class/instance,overwrite/new)
-            self.windowTitle()+": Console" : "In the Console tab you can execute code that can interact with the program.", #TODO: More Text; describe namespace behaviour; describe build-in commands like dpl()
-            self.windowTitle()+": Inspect" : "The Inspect tab allows you to browse the entire program including all imported modules.", #TODO: More Text
-            self.windowTitle()+": Options" : "The Options tab currently only lets you change the font of the code editor.",
-            self.windowTitle()+": Plot" :   "The Plot tab allows you to display matplotlib plots.\nTo activate the plot initially you have to press the button to create the plot widget.\n"+
-                                            "Once the widget is created you have access to the AGeGW.MplWidget_2D_Plot object under the name `Plot` in the Console tab.", #TODO: Describe available methods and add some example code
-            })
+        App().HelpWindow.addHelpCategory("AGeLib",{self.windowTitle():{"_TOP_":help_text,
+            "Overload": "The Overload tab allows you to overload any method in the current program.\n"+
+                        "The changes are only temporary and are lost when the program ends.", #TODO: More Text; describe behaviour; describe operation modes (class/instance,overwrite/new)
+            "Console" : "In the Console tab you can execute code that can interact with the program.", #TODO: More Text; describe namespace behaviour; describe build-in commands like dpl()
+            "Inspect" : "The Inspect tab allows you to browse the entire program including all imported modules.", #TODO: More Text
+            "Options" : "The Options tab currently only lets you change the font of the code editor.",
+            "Plot"    : "The Plot tab allows you to display matplotlib plots.\nTo activate the plot initially you have to press the button to create the plot widget.\n"+
+                        "Once the widget is created you have access to the AGeGW.MplWidget_2D_Plot object under the name `Plot` in the Console tab.", #TODO: Describe available methods and add some example code
+            }})
     
     def setGlobals(self, Globals = None):
         """
@@ -1341,6 +1636,10 @@ class exec_Window(AWWF):
     def updateFonts(self, font):
         self.ConsoleWidget.Console.setFont(font)
         self.OverloadWidget.Console.setFont(font)
+    
+    def activateWindow(self, *args):
+        super().activateWindow(*args)
+        self.ConsoleWidget.Console.setEditorFocus()
     
     @property
     def Plot(self):
