@@ -85,6 +85,7 @@ class ModListItemWidget(AGeWidgets.TightGridWidget):
         return super(ModListItemWidget, self).eventFilter(source, event) # let the normal eventFilter handle the event
     
     def reorder(self, position):
+        down = position > self.PlayerListWidget.indexFromItem(self.Item).row()
         if position == 0: position = 1
         # There is no way to move an item without destroying its widget
         # except for drag and drop which I don't want to automate for this task
@@ -101,7 +102,7 @@ class ModListItemWidget(AGeWidgets.TightGridWidget):
         # I should probably use a QListView instead a QListWidget but I am too stubborn...
         # So instead I will use the sort trick
         self.setOrderButBlockSignal(0)
-        self.ModListWidget.prepareInsert(position)
+        self.ModListWidget.prepareInsert(position, down)
         self.setOrderButBlockSignal(position)
         self.ModListWidget.sortItems()
         self.ModListWidget.refreshOrderDisplays()
@@ -147,10 +148,13 @@ class ModListWidget(AGeWidgets.ListWidget):
             w.setOrderButBlockSignal(c+1)
         self.IsModified = True
     
-    def prepareInsert(self, pos):
-        for c, i, w, d in self.enumItems():
-            if w.Order >= pos:
-                w.setOrderButBlockSignal(w.Order+1)
+    def prepareInsert(self, pos: int, down: bool):
+        "prepare insert by adjusting the position display of all items so that the order can be refreshed"
+        for _, _, w, _ in self.enumItems():
+            if down and w.Order == pos:
+                w.setOrderButBlockSignal(w.Order - 1)
+            elif w.Order >= pos:
+                w.setOrderButBlockSignal(w.Order + 1)
     
     def loadModListFromWorkshopFolder(self):
         mod_folders = [name for name in os.listdir(self.MainWindow.WHModFolder) if os.path.isdir(os.path.join(self.MainWindow.WHModFolder, name))]
